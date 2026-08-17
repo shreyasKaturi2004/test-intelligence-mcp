@@ -11,6 +11,14 @@ is imported anywhere in the test session — `test_intelligence.config.settings`
 whatever DATABASE_URL is visible then. Because conftest.py is always imported by
 pytest before any test module, doing it here at module level (not inside a fixture)
 guarantees the ordering.
+
+The host:port portion is read from whatever DATABASE_URL is already in the
+environment (falling back to the local-dev default) rather than hardcoded, so this
+works unmodified wherever Postgres actually is reachable — localhost:5433 for local
+dev/docker-compose, but also CI, a different port, or a non-localhost host — without
+this file needing to know which. Only the database *name* is swapped, since the
+whole point is running against an isolated, disposable database, never whatever
+DATABASE_URL's caller actually pointed at.
 """
 
 from __future__ import annotations
@@ -18,10 +26,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-
-os.environ["DATABASE_URL"] = (
-    "postgresql+asyncpg://test_intelligence:test_intelligence@localhost:5433/test_intelligence_test"
-)
+from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 import pytest_asyncio
@@ -33,13 +38,24 @@ from alembic import command
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# A maintenance connection to the regular dev database, used only to issue
-# CREATE DATABASE / DROP DATABASE for the disposable test database below — you can't
-# drop or create the database you're currently connected to.
-ADMIN_DATABASE_URL = (
+_DEFAULT_DATABASE_URL = (
     "postgresql+asyncpg://test_intelligence:test_intelligence@localhost:5433/test_intelligence"
 )
+
+
+def _with_db_name(database_url: str, db_name: str) -> str:
+    parts = urlsplit(database_url)
+    return urlunsplit(parts._replace(path=f"/{db_name}"))
+
+
+# The "real" dev/CI database — whatever DATABASE_URL the environment already
+# provides (e.g. set via $GITHUB_ENV in CI) — used only as a maintenance connection
+# to issue CREATE DATABASE / DROP DATABASE for the disposable test database below
+# (you can't drop or create the database you're currently connected to).
+ADMIN_DATABASE_URL = os.environ.get("DATABASE_URL", _DEFAULT_DATABASE_URL)
 TEST_DB_NAME = "test_intelligence_test"
+
+os.environ["DATABASE_URL"] = _with_db_name(ADMIN_DATABASE_URL, TEST_DB_NAME)
 
 
 @pytest_asyncio.fixture(scope="session", autouse=True)
