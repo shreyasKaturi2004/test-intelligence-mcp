@@ -1,0 +1,37 @@
+# Docker Compose spins up one or more containers as a defined group, networked
+# together, from a single YAML file — instead of typing out long `docker run`
+# commands by hand. Here it's just one container: a Postgres database for local
+# development. `docker-compose up` reads this file, pulls the image if needed,
+# and starts the container with the settings below.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: test-intelligence-postgres
+    restart: unless-stopped
+    environment:
+      # These seed the *initial* superuser/db on first container start only.
+      # Must match DATABASE_URL in your .env — see .env.example.
+      POSTGRES_USER: test_intelligence
+      POSTGRES_PASSWORD: test_intelligence
+      POSTGRES_DB: test_intelligence
+    ports:
+      # host:container — lets you connect from the host machine at localhost:5433.
+      # Host side is 5433, not the Postgres-default 5432, because a native Postgres
+      # install (or another container) commonly already owns 5432 on the host — this
+      # avoids that collision entirely rather than requiring you to free up 5432.
+      # The container's *internal* port is still the Postgres default, 5432.
+      - "5433:5432"
+    volumes:
+      # Named volume so data survives `docker-compose down` (but not `down -v`).
+      # Without this, every container recreation would start from an empty database.
+      - test_intelligence_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Lets other tooling (and us, manually) check readiness with
+      # `docker-compose ps` instead of guessing when Postgres has finished booting.
+      test: ["CMD-SHELL", "pg_isready -U test_intelligence -d test_intelligence"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  test_intelligence_pgdata:

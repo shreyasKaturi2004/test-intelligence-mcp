@@ -1,0 +1,5 @@
+# Rootdir marker — see tests/fixtures/sample_repo/pyproject.toml for why this
+# matters (without it, pytest's rootdir search walks up into this project's own
+# conftest.py).
+[tool.pytest.ini_options]
+testpaths = ["tests"]

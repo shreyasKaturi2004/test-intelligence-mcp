@@ -1,0 +1,143 @@
+# GitHub Actions: a CI system built into GitHub itself. A "workflow" (this file)
+# describes one or more "jobs" that run automatically in response to repo events
+# (here: opening/updating a PR, or pushing to main). Each job runs on a fresh,
+# throwaway virtual machine ("runner") — nothing persists between runs except
+# what you explicitly cache or upload. A job is a sequence of "steps"; each step
+# either runs a shell command or invokes a reusable "action" (a packaged step
+# someone else wrote — actions/checkout, astral-sh/setup-uv, etc. below).
+#
+# This workflow is the project testing itself: it installs the same tools a
+# contributor would install locally (uv, Postgres), runs this project's own test
+# suite with a coverage gate, and even runs detect_flaky_tests against this
+# project's own tests through the real MCP layer — see scripts/ci_report.py.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  # Below this, the build fails outright (see --cov-fail-under below) — set a
+  # little under this project's actual coverage (currently ~93%) so there's
+  # headroom before a genuinely-thin PR gets flagged, while still catching a
+  # real regression.
+  COVERAGE_THRESHOLD: "80"
+
+# The default GITHUB_TOKEN GitHub hands every workflow run is read-only unless a
+# workflow explicitly asks for more — required here so the PR-comment step
+# (further down) is allowed to post at all.
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    # A "service container" is a second Docker container GitHub Actions starts
+    # alongside the job's own runner, on the same network — the job's steps reach
+    # it at localhost. This is the CI equivalent of `docker-compose up -d`
+    # locally: same image, same credentials, so behaviour matches dev exactly.
+    # GitHub Actions blocks every later step from starting until the healthcheck
+    # below passes, so there's no need to hand-write a "wait for Postgres" loop.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test_intelligence
+          POSTGRES_PASSWORD: test_intelligence
+          POSTGRES_DB: test_intelligence
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U test_intelligence -d test_intelligence"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: |
+          uv python install 3.11
+          uv sync --extra dev
+
+      - name: Configure environment
+        # $GITHUB_ENV is a special file GitHub Actions reads after each step —
+        # anything appended here becomes an env var for every step that follows,
+        # the workflow equivalent of `.env` (which doesn't exist on the runner;
+        # nothing here is secret, so plain env vars are fine, no repo secrets needed).
+        run: |
+          echo "DATABASE_URL=postgresql+asyncpg://test_intelligence:test_intelligence@localhost:5433/test_intelligence" >> "$GITHUB_ENV"
+          echo "TI_ALLOWED_REPO_ROOTS=${{ github.workspace }}" >> "$GITHUB_ENV"
+          echo "TI_SUBPROCESS_TIMEOUT_SECONDS=300" >> "$GITHUB_ENV"
+
+      - name: Apply database migrations
+        run: uv run alembic upgrade head
+
+      - name: Run this project's own test suite with coverage
+        run: |
+          uv run pytest \
+            --cov --cov-report=term-missing --cov-report=json:coverage.json \
+            --cov-fail-under=${{ env.COVERAGE_THRESHOLD }} \
+            --junitxml=junit.xml
+
+      - name: Detect flaky tests in this project's own suite
+        # Runs even if the coverage-gated step above failed, so a PR that
+        # regresses coverage still gets a full picture in one CI run rather than
+        # needing a second push just to see the flaky-test report.
+        if: always()
+        run: uv run python scripts/ci_report.py
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.json
+          if-no-files-found: ignore
+
+      - name: Upload flaky test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flaky-report
+          path: flaky-report.json
+          if-no-files-found: ignore
+
+      - name: Write job summary
+        # $GITHUB_STEP_SUMMARY is rendered as Markdown directly on the workflow
+        # run's page in the GitHub UI — the simplest way to surface a report,
+        # and it works identically for PRs from forks (unlike the comment step
+        # below, which forks can't get write access for).
+        if: always()
+        run: cat ci-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the PR
+        if: always() && github.event_name == 'pull_request'
+        # A PR opened from a fork gets a read-only GITHUB_TOKEN no matter what
+        # `permissions:` above says (a GitHub security restriction) — this step
+        # would fail for those. continue-on-error keeps that from failing the
+        # whole job; the step summary above covers that case regardless.
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.readFileSync('ci-summary.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: summary,
+            });

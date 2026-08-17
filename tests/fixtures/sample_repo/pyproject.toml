@@ -1,0 +1,11 @@
+# This file's only real job is to give pytest a rootdir marker inside sample_repo/.
+#
+# Without it, pytest's rootdir search walks UP past sample_repo (which has no config
+# file of its own) until it finds the real project's pyproject.toml two levels up —
+# and then pulls in the real project's tests/conftest.py (with its Postgres-backed
+# autouse fixture) along the way. That defeats the entire point of sample_repo being
+# an isolated, throwaway "target repo" for runner tests to execute against: it would
+# silently depend on this project's own dev database being reachable, which a repo
+# being analysed by this MCP server never should.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
